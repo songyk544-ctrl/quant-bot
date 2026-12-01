@@ -14,7 +14,7 @@ def functions(exists,loader):
     module=ast.parse((Path(__file__).resolve().parents[1]/'scraper.py').read_text())
     body=[node for node in module.body if isinstance(node,ast.FunctionDef) and node.name in
           ('_normalize_history_frame','merge_history_snapshot')]
-    namespace={'pd':pd,'csv_exists':exists,'read_table_prefer_db':loader}
+    namespace={'pd':pd,'REGULAR_HISTORY':'history_krx_regular.csv','csv_exists':exists,'read_table_prefer_db':loader}
     exec(compile(ast.Module(body=body,type_ignores=[]),'scraper_history_functions','exec'),namespace)
     return namespace['merge_history_snapshot']
 

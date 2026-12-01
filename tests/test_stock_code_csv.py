@@ -14,15 +14,16 @@ from unittest.mock import Mock
 import pandas as pd
 
 from db_utils import csv_exists, migrate_csv_to_sqlite_once, read_table, write_table
+from services.regular_prices import CONFIRMED, MIN_SIGNAL_SESSIONS, REGULAR_HISTORY
 
 
 class FrozenDateTime(datetime):
     @classmethod
     def now(cls, tz=None):
-        return cls(2026, 11, 30, 9, tzinfo=timezone.utc).astimezone(tz)
+        return cls(2026, 11, 30, 17, tzinfo=timezone.utc).astimezone(tz)
 
 
-def cached_scraper():
+def cached_scraper(confirmed=True):
     scraper = Path(__file__).resolve().parents[1] / "scraper.py"
     tree = ast.parse(scraper.read_text(encoding="utf-8"))
     helpers = {
@@ -46,7 +47,9 @@ def cached_scraper():
         "get_live_macro_and_news": lambda: ("", "", 0, ""),
         "get_target_stock_list": lambda **_: pd.DataFrame(),
         "get_kis_access_token": get_token,
-        "NORMAL_LOOKBACK_DAYS": 20, "FULL_PARSE_LOOKBACK_DAYS": 120,
+        "CONFIRMED": CONFIRMED, "MIN_SIGNAL_SESSIONS": MIN_SIGNAL_SESSIONS,
+        "REGULAR_HISTORY": REGULAR_HISTORY, "FULL_PARSE_LOOKBACK_DAYS": 120,
+        "load_scraper_reference": lambda _: ("a"*64, {}, {("005930", "2026-11-30"): {}}) if confirmed else None,
         "calculate_dynamic_score": lambda **_: 40,
         "resolve_theme_label": lambda code, name, sector: sector,
         "calculate_qualitative_score": lambda **_: (60, {}),
@@ -79,9 +82,10 @@ class StockCodeCsvTest(unittest.TestCase):
                 data.mkdir()
                 snap = data / "data.csv"
                 snap.write_text(
-                    "종목명,종목코드,추세상승,매수후보,스윙우선순위,V5종합점수\n"
-                    f"Stock A,{codes[0]},True,관찰,55,72.5\n"
-                    f"Stock B,{codes[1]},True,관찰,50,40.0\n", encoding="utf-8",
+                    "종목명,종목코드,추세상승,매수후보,스윙우선순위,V5종합점수,price_date,price_finality,price_input_sha256\n"
+                    f"Stock A,{codes[0]},True,관찰,55,72.5,2026-11-30,confirmed,{'a'*64}\n"
+                    f"Stock B,{codes[1]},True,관찰,50,40.0,2026-11-30,confirmed,{'a'*64}\n",
+                    encoding="utf-8",
                 )
                 (data / "history.csv").write_text("종목명,일자\nStock A,20261130\n", encoding="utf-8")
                 for _ in range(3):
@@ -92,6 +96,19 @@ class StockCodeCsvTest(unittest.TestCase):
                                          {"Stock A": codes[0], "Stock B": codes[1]})
                         self.assertEqual(len(rows), 2)
                     self.assertEqual(csv_rows(snap)[0]["V5종합점수"], "72.5")
+        get_token.assert_not_called()
+
+    def test_unconfirmed_run_preserves_cached_inputs_and_outputs(self):
+        run, get_token = cached_scraper(confirmed=False)
+        with TemporaryDirectory() as tmp, chdir(tmp), redirect_stdout(StringIO()) as output:
+            data = Path("data")
+            data.mkdir()
+            snapshot = data / "data.csv"
+            snapshot.write_bytes(b"old snapshot")
+            run()
+            self.assertIn("provisional", output.getvalue())
+            self.assertEqual(snapshot.read_bytes(), b"old snapshot")
+            self.assertEqual(list(data.iterdir()), [snapshot])
         get_token.assert_not_called()
 
     def test_csv_type_options_keep_stock_codes_as_strings(self):
