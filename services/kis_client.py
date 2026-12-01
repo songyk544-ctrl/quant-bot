@@ -82,6 +82,7 @@ def history_row_from_kis_daily(name, code, daily, day, bar, price_evidence, quer
         "거래량": vol,
         "거래대금(억)": trade_value / 100_000_000,
         "종목코드": code, "flow_api": "FHPTJ04160001", "flow_observed_at": queried_at,
+        "price_observed_at": queried_at,
         **price_columns(day, price_evidence, bar),
     }
 

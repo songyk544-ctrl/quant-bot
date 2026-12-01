@@ -1,14 +1,45 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from services.regular_prices import SOURCE, bind_regular_days, read_regular_prices
+from services.regular_prices import (CALENDAR_SOURCE, SOURCE, bind_provisional_days, bind_regular_days,
+                                     load_calendar, read_regular_prices, signal_window)
 
 
 class RegularPricesTests(unittest.TestCase):
+    def test_official_window_distinguishes_a_holiday_from_a_shared_missing_session(self):
+        now = datetime(2026, 11, 12, tzinfo=timezone.utc)
+        first = date(2026, 9, 28)
+        dates = [first + timedelta(days=i) for i in range(45)]
+        holiday = date(2026, 10, 9)
+        sessions = [d.isoformat() for d in dates if d.weekday() < 5 and d != holiday]
+        calendar = {'start': first.isoformat(), 'end': dates[-1].isoformat(), 'sessions': sessions,
+                    'verified': True, 'source': CALENDAR_SOURCE, 'observed_at': now.isoformat()}
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'calendar.json'
+            raw = json.dumps(calendar).encode()
+            path.write_bytes(raw)
+            with patch.dict('os.environ', {'ALPHAPULSE_KRX_CALENDAR_FILE': str(path),
+                                           'ALPHAPULSE_KRX_CALENDAR_SHA256': sha256(raw).hexdigest()}):
+                window = signal_window(load_calendar(now), sessions[-1])
+        self.assertEqual(window, sessions[-26:])
+        self.assertNotIn(holiday.isoformat(), window)
+        missing = window[8]
+        observed = [d for d in sessions if d != missing][-26:]
+        prices = {('005930', d): {'close': 103, 'volume': 10} for d in observed}
+        daily = [{'stck_bsop_date': d.replace('-', ''), 'stck_clpr': '100', 'acml_vol': '10'}
+                 for d in reversed(observed)]
+        provisional = bind_provisional_days(daily, sessions[-1], 26)
+        confirmed = bind_regular_days('005930', daily, prices, sessions[-1], 26)
+        self.assertEqual(provisional[0][2]['close'], 100)
+        self.assertEqual(confirmed[0][2]['close'], 103)
+        self.assertEqual(len(confirmed), 26)
+        self.assertNotEqual([day for _, day, _ in confirmed], window[::-1])
+
     def test_only_pinned_official_history_can_supply_a_kis_flow_window(self):
         now = datetime(2026, 11, 11, tzinfo=timezone.utc)
         payload = {'schema_version': 1, 'source': SOURCE, 'venue': 'KRX', 'session': 'regular',
