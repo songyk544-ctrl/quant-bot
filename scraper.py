@@ -14,7 +14,10 @@ from pathlib import Path
 import tomllib
 import argparse
 import io
-from db_utils import read_table, write_table, migrate_csv_to_sqlite_once, csv_exists, resolve_csv_path
+from db_utils import (
+    csv_exists, migrate_csv_to_sqlite_once, read_csv_preserving_stock_codes,
+    read_table, resolve_csv_path, write_table,
+)
 from news_utils import (
     normalize_text as _normalize_text,
     extract_source as _extract_source,
@@ -85,7 +88,7 @@ def safe_read_csv_with_conflict_guard(path, **kwargs):
     복구 불가 시 빈 DataFrame 반환.
     """
     try:
-        return pd.read_csv(path, **kwargs)
+        return read_csv_preserving_stock_codes(path, **kwargs)
     except Exception:
         pass
     try:
@@ -99,7 +102,7 @@ def safe_read_csv_with_conflict_guard(path, **kwargs):
             cleaned.append(line)
         if not cleaned:
             return pd.DataFrame()
-        return pd.read_csv(io.StringIO("".join(cleaned)), **kwargs)
+        return read_csv_preserving_stock_codes(io.StringIO("".join(cleaned)), **kwargs)
     except Exception:
         return pd.DataFrame()
 

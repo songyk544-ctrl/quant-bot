@@ -1,11 +1,26 @@
 import os
 import shutil
+from collections import defaultdict
 from pathlib import Path
 
 import pandas as pd
 
 
 DATA_DIR = "data"
+STOCK_CODE_COLUMN = "종목코드"
+
+
+def read_csv_preserving_stock_codes(path, **kwargs) -> pd.DataFrame:
+    """Read identifiers as text before pandas can infer numeric values."""
+    dtype = kwargs.pop("dtype", None)
+    if dtype is None:
+        column_types = {}
+    elif isinstance(dtype, dict):
+        column_types = dtype.copy()
+    else:
+        column_types = defaultdict(lambda: dtype)
+    column_types[STOCK_CODE_COLUMN] = str
+    return pd.read_csv(path, dtype=column_types, **kwargs)
 
 
 def resolve_csv_path(csv_path: str, migrate_legacy_root: bool = True) -> str:
@@ -56,17 +71,17 @@ def read_table(
     resolved_csv = resolve_csv_path(csv_fallback) if csv_fallback else None
     if resolved_csv and os.path.exists(resolved_csv):
         try:
-            kwargs = read_csv_kwargs or {}
+            kwargs = dict(read_csv_kwargs or {})
             kwargs.setdefault("encoding", "utf-8-sig")
-            return pd.read_csv(resolved_csv, **kwargs)
+            return read_csv_preserving_stock_codes(resolved_csv, **kwargs)
         except Exception:
             return pd.DataFrame()
     if csv_fallback and os.path.exists(csv_fallback):
         # 레거시 루트 fallback (이동 실패 시)
         try:
-            kwargs = read_csv_kwargs or {}
+            kwargs = dict(read_csv_kwargs or {})
             kwargs.setdefault("encoding", "utf-8-sig")
-            return pd.read_csv(csv_fallback, **kwargs)
+            return read_csv_preserving_stock_codes(csv_fallback, **kwargs)
         except Exception:
             return pd.DataFrame()
     return pd.DataFrame()
@@ -83,6 +98,8 @@ def write_table(
     if csv_path:
         kwargs = csv_kwargs or {}
         resolved_csv = resolve_csv_path(csv_path)
+        if STOCK_CODE_COLUMN in df.columns:
+            df = df.astype({STOCK_CODE_COLUMN: "string"})
         df.to_csv(resolved_csv, **kwargs)
 
 
