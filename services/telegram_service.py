@@ -369,8 +369,22 @@ def build_telegram_action_message(
     regime,
     is_eod_updated,
     source_health=None,
+    *,
+    provisional_day=None,
 ):
     """모바일에서 빠르게 판단할 수 있는 수급 추천 중심 장마감 브리프."""
+    if provisional_day:
+        lines = ['AlphaPulse 잠정 수급 브리프', f'기준일 {provisional_day} · {now_kst:%Y-%m-%d %H:%M} KST',
+                 f'시장 국면 {regime}', '', '[관찰 후보]']
+        ranking = _current_snapshot(df_final)
+        if not ranking.empty and '스윙우선순위' in ranking:
+            candidates = ranking.sort_values('스윙우선순위', ascending=False).head(3)
+            for _, row in candidates.iterrows():
+                lines.append(f"- {_name(row.get('종목명'))} · {_score(row.get('스윙우선순위'))}점")
+        else:
+            lines.append('잠정 후보 조회 보류')
+        _append_source_health(lines, source_health)
+        return '\n'.join(lines)
     session_label = "장마감" if is_eod_updated else "장중"
     snapshot = _current_snapshot(df_final)
     try:

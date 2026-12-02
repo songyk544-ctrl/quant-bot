@@ -61,9 +61,11 @@ def safe_api_float(val):
         return 0.0
 
 
-def history_row_from_kis_daily(name, daily):
-    close_prc = safe_api_float(daily.get("stck_clpr"))
-    vol = safe_api_float(daily.get("acml_vol"))
+def history_row_from_kis_daily(name, code, daily, day, bar, price_evidence, queried_at):
+    from .regular_prices import price_columns
+
+    close_prc = float(bar['close'])
+    vol = float(bar['volume'])
     trade_value = vol * close_prc
     f_amt = safe_api_float(daily.get("frgn_ntby_qty")) * close_prc
     p_amt = safe_api_float(daily.get("fund_ntby_qty")) * close_prc
@@ -79,6 +81,9 @@ def history_row_from_kis_daily(name, daily):
         "사모": pef_amt / 1_000_000,
         "거래량": vol,
         "거래대금(억)": trade_value / 100_000_000,
+        "종목코드": code, "flow_api": "FHPTJ04160001", "flow_observed_at": queried_at,
+        "price_observed_at": queried_at,
+        **price_columns(day, price_evidence, bar),
     }
 
 
@@ -92,7 +97,8 @@ def previous_kis_cursor_date(oldest_raw_date):
     return cursor.strftime("%Y%m%d")
 
 
-def collect_kis_history_backfill(name, code, url_kis, headers, input_date, cutoff, max_pages):
+def collect_kis_history_backfill(name, code, url_kis, headers, input_date, cutoff, max_pages,
+                                 *, official_bars, price_evidence):
     rows = []
     seen_dates = set()
     cursor_date = input_date
@@ -104,10 +110,11 @@ def collect_kis_history_backfill(name, code, url_kis, headers, input_date, cutof
             "FID_COND_MRKT_DIV_CODE": "J",
             "FID_INPUT_ISCD": code,
             "FID_INPUT_DATE_1": cursor_date,
-            "FID_ORG_ADJ_PRC": "0",
-            "FID_ETC_CLS_CODE": "0",
+            "FID_ORG_ADJ_PRC": "",
+            "FID_ETC_CLS_CODE": "",
         }
         res = requests.get(url_kis, headers=headers, params=params, timeout=8)
+        queried_at = datetime.now().astimezone().isoformat()
         payload = res.json() if res.text else {}
         if res.status_code != 200 or payload.get("rt_cd") != "0":
             failed_pages += 1
@@ -134,8 +141,10 @@ def collect_kis_history_backfill(name, code, url_kis, headers, input_date, cutof
             except Exception:
                 continue
             page_dates.append(raw_date)
-            if day >= cutoff and raw_date not in seen_dates:
-                rows.append(history_row_from_kis_daily(name, daily))
+            bar = official_bars.get((code, day.isoformat()))
+            if bar is not None and day >= cutoff and raw_date not in seen_dates:
+                rows.append(history_row_from_kis_daily(name, code, daily, day.isoformat(),
+                                                       bar, price_evidence, queried_at))
                 seen_dates.add(raw_date)
                 added_on_page += 1
 

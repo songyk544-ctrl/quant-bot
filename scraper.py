@@ -14,6 +14,7 @@ from pathlib import Path
 import tomllib
 import argparse
 import io
+from hashlib import sha256
 from db_utils import (
     csv_exists, migrate_csv_to_sqlite_once, read_csv_preserving_stock_codes,
     read_table, resolve_csv_path, write_table,
@@ -30,10 +31,17 @@ from services.kis_client import (
     URL_BASE,
     collect_kis_history_backfill as _collect_kis_history_backfill,
     get_kis_access_token,
+    history_row_from_kis_daily,
     resolve_kis_credentials,
     safe_api_float,
 )
 from services.backtest_generation_service import build_backtest_candidate_scores
+from services.regular_prices import (
+    CONFIRMED, PROVISIONAL, MIN_SIGNAL_SESSIONS, PROVISIONAL_HISTORY, REGULAR_HISTORY,
+    REGULAR_DATA, REGULAR_SCORES, bind_provisional_days, bind_regular_days,
+    load_calendar, load_scraper_reference, price_columns, read_confirmed_as_of, signal_window,
+    write_confirmed_bundle,
+)
 from services.scoring_service import (
     blend_quant_qual_score,
     calculate_market_leadership_score,
@@ -162,7 +170,7 @@ def _normalize_history_frame(df):
     return out
 
 
-def merge_history_snapshot(new_history):
+def merge_history_snapshot(new_history, history_file="history.csv"):
     """
     KIS 일봉 응답은 최근 구간만 내려오므로 history.csv를 덮어쓰면 백테스트 시작점이 계속 흔들립니다.
     기존 누적분과 새 수집분을 종목명+일자 기준으로 병합해 과거 구간을 보존합니다.
@@ -174,9 +182,9 @@ def merge_history_snapshot(new_history):
         return pd.DataFrame()
 
     frames = []
-    if csv_exists("history.csv"):
+    if csv_exists(history_file):
         try:
-            previous = read_table_prefer_db("history.csv")
+            previous = read_table_prefer_db(history_file)
             old_norm = _normalize_history_frame(previous)
         except Exception:
             raise RuntimeError("history_existing_snapshot_unreadable") from None
@@ -187,6 +195,20 @@ def merge_history_snapshot(new_history):
         frames.append(old_norm)
     frames.append(new_norm)
 
+    if history_file == REGULAR_HISTORY and len(frames) == 2:
+        # Existing confirmed rows retain their audit timestamp and evidence.
+        # A differing price needs a separate correction review.
+        keys = ["종목명", "일자"]
+        fields = ["price_open", "price_high", "price_low", "price_close",
+                  "price_volume", "price_trade_value"]
+        previous = frames[0].set_index(keys)
+        incoming = new_norm.set_index(keys)
+        overlap = previous.index.intersection(incoming.index)
+        if not previous.index.is_unique or not incoming.index.is_unique:
+            raise RuntimeError("regular_history_duplicate_bar")
+        if not previous.loc[overlap, fields].eq(incoming.loc[overlap, fields]).to_numpy().all():
+            raise RuntimeError("regular_history_revision_requires_review")
+        frames[1] = incoming.loc[~incoming.index.isin(overlap)].reset_index()
     merged = pd.concat(frames, ignore_index=True, sort=False)
     merged = merged.dropna(subset=["종목명", "일자_dt"])
     merged = merged.sort_values(["종목명", "일자_dt"])
@@ -202,10 +224,10 @@ def _risk_state_from_mdd(mdd):
     return "High" if mdd <= -8 else ("Medium" if mdd <= -4 else "Low")
 
 
-def _load_history_prices():
-    if not csv_exists("history.csv"):
+def _load_history_prices(history_file=REGULAR_HISTORY):
+    hist = _load_analysis_history(history_file)
+    if hist.empty:
         return pd.DataFrame(columns=["종목명", "일자_dt", "종가"])
-    hist = read_table_prefer_db("history.csv")
     if hist.empty or not {"종목명", "일자", "종가"}.issubset(hist.columns):
         return pd.DataFrame(columns=["종목명", "일자_dt", "종가"])
     out = hist[["종목명", "일자", "종가"]].copy()
@@ -221,9 +243,16 @@ def _load_history_prices():
 
 
 def _load_history_for_replay():
-    if not csv_exists("history.csv"):
+    return _load_analysis_history(REGULAR_HISTORY)
+
+
+def _load_analysis_history(history_file):
+    if not csv_exists(history_file):
         return pd.DataFrame()
-    hist = read_table_prefer_db("history.csv")
+    hist = read_table_prefer_db(history_file)
+    status = CONFIRMED if history_file == REGULAR_HISTORY else PROVISIONAL
+    if "price_finality" not in hist or not hist["price_finality"].eq(status).all():
+        return pd.DataFrame()
     required = {"종목명", "일자", "종가", "외인", "연기금", "투신", "사모"}
     if hist.empty or not required.issubset(hist.columns):
         return pd.DataFrame()
@@ -267,15 +296,20 @@ def build_replay_score_trend(top_n=3, min_lookback=10):
     ]
     existing = pd.DataFrame(columns=replay_cols)
     force_rebuild = os.environ.get("FORCE_REPLAY_REBUILD", "").strip().lower() in {"1", "true", "yes"}
-    if csv_exists("replay_score_trend.csv") and not force_rebuild:
+    if csv_exists("replay_score_trend.csv"):
         try:
             existing = read_table_prefer_db("replay_score_trend.csv", on_bad_lines="skip")
+            if (not existing.empty and ("price_finality" not in existing
+                    or not existing["price_finality"].eq(CONFIRMED).all())):
+                return pd.DataFrame()
             if existing.empty or "날짜" not in existing.columns:
                 existing = pd.DataFrame(columns=replay_cols)
         except Exception as e:
             print(f"[WARN] 기존 replay_score_trend.csv 로드 실패, 새로 생성합니다: {e}")
             existing = pd.DataFrame(columns=replay_cols)
 
+    if force_rebuild:
+        existing = pd.DataFrame(columns=replay_cols)
     meta = read_table_prefer_db("data.csv")
     if meta.empty or "종목명" not in meta.columns:
         return existing
@@ -416,6 +450,7 @@ def build_replay_score_trend(top_n=3, min_lookback=10):
     replay = replay.sort_values(["날짜_dt", "순위", "종목명"])
     replay = replay.drop_duplicates(["날짜", "종목명"], keep="first")
     replay = replay.drop(columns=["날짜_dt"])
+    replay["price_finality"] = CONFIRMED
     write_table_dual(replay, "replay_score_trend.csv", index=False, encoding="utf-8-sig")
     return replay
 
@@ -425,14 +460,27 @@ def build_swing_backtest_files(top_n=3, horizons=SWING_HORIZONS, primary_horizon
     종가 진입 후 D+5/D+10 종가 청산 기준의 신호 성과 파일을 생성합니다.
     GitHub Actions의 일일 실행에서도 기존 history/score_trend만으로 재현되도록 설계합니다.
     """
-    if not csv_exists("history.csv"):
+    actual_score = load_score_trend_safe(REGULAR_SCORES) if csv_exists(REGULAR_SCORES) else pd.DataFrame()
+    if not actual_score.empty and ("price_finality" not in actual_score
+            or not actual_score["price_finality"].eq(CONFIRMED).all()):
+        print("[backtest] archived score history kept pending regular-session review")
         return pd.DataFrame(), pd.DataFrame()
-
-    replay_score = build_replay_score_trend(top_n=top_n)
-    actual_score = pd.DataFrame()
-    if csv_exists("score_trend.csv"):
-        actual_score = load_score_trend_safe()
+    if not actual_score.empty:
+        observed_day = pd.to_datetime(actual_score.get("price_observed_at"), utc=True, errors="coerce")
+        # This legacy simulator enters at the signal date's close. A finalized
+        # historical export available on a later day cannot justify that fill.
+        if (observed_day is None or observed_day.isna().any()
+                or (observed_day.dt.tz_convert("Asia/Seoul").dt.strftime("%Y-%m-%d")
+                    > actual_score["날짜"].astype(str)).any()):
+            print("[backtest] legacy entry predates reviewed price availability")
+            return pd.DataFrame(), pd.DataFrame()
     prices = _load_history_prices()
+    if prices.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    if prices.groupby("종목명")["일자_dt"].nunique().min() != prices["일자_dt"].nunique():
+        print("[backtest] confirmed price window incomplete")
+        return pd.DataFrame(), pd.DataFrame()
+    replay_score = build_replay_score_trend(top_n=top_n)
     score, backtest_start_date = build_backtest_candidate_scores(actual_score, replay_score, top_n=top_n)
     if score.empty or prices.empty:
         return pd.DataFrame(), pd.DataFrame()
@@ -1010,11 +1058,13 @@ def safe_float(text):
     try: return float(text.replace(',', '').replace('%', '').strip())
     except: return 0.0
 
-def enrich_trend_quality_from_history(df_final):
+def enrich_trend_quality_from_history(df_final, history_file=REGULAR_HISTORY, *, as_of_date=None):
     """history.csv의 최근 종가로 정배열/추세품질을 재계산해 캐시 모드에서도 같은 필터를 적용."""
     if df_final.empty or "종목명" not in df_final.columns:
         return df_final
-    hist = _load_history_prices()
+    hist = _load_history_prices(history_file)
+    if as_of_date is not None:
+        hist = hist[hist['일자_dt'] <= pd.Timestamp(as_of_date)]
     if hist.empty:
         return df_final
 
@@ -1129,7 +1179,8 @@ def apply_theme_crowding_penalty(df_final, top_n=40, crowd_ratio=0.3):
         df_out.at[idx, "AI수급점수"] = max(0.0, round(new_score, 2))
     return df_out.sort_values("AI수급점수", ascending=False)
 
-def apply_score_stability(df_final, today_date, max_daily_delta=8.0, smooth_alpha=0.7):
+def apply_score_stability(df_final, today_date, max_daily_delta=8.0, smooth_alpha=0.7,
+                          score_file=REGULAR_SCORES, finality=CONFIRMED):
     """
     1) 점수 변동성 관리:
     - 전일 점수와 EMA 블렌딩(smooth_alpha)
@@ -1137,16 +1188,17 @@ def apply_score_stability(df_final, today_date, max_daily_delta=8.0, smooth_alph
     """
     if df_final.empty or "AI수급점수" not in df_final.columns or "종목명" not in df_final.columns:
         return df_final
-    if not csv_exists("score_trend.csv"):
+    if not csv_exists(score_file):
         return df_final
     try:
-        df_tr = load_score_trend_safe()
+        df_tr = load_score_trend_safe(score_file)
     except Exception:
         return df_final
-    if df_tr.empty or "날짜" not in df_tr.columns:
+    if df_tr.empty or not {"날짜", "price_finality"} <= set(df_tr):
         return df_final
+    df_tr = df_tr[df_tr["price_finality"].eq(finality)]
 
-    dates = sorted(df_tr["날짜"].astype(str).unique(), reverse=True)
+    dates = sorted((day for day in df_tr["날짜"].astype(str).unique() if day < str(today_date)), reverse=True)
     prev_date = None
     for d in dates:
         if str(d) != str(today_date):
@@ -1243,7 +1295,7 @@ def add_signal_confidence(df_final, current_vix=20.0):
     out["신호레짐"] = regime_label
     return out
 
-def apply_theme_contribution_guard(df_final, today_date, current_vix=20.0, top_n=40):
+def apply_theme_contribution_guard(df_final, today_date, current_vix=20.0, top_n=40, *, persist=True):
     """
     4) 테마/뉴스 품질 모니터링 자동화:
     - 상위권 뉴스테마가점 분포를 기록(theme_quality_trend.csv)
@@ -1307,6 +1359,8 @@ def apply_theme_contribution_guard(df_final, today_date, current_vix=20.0, top_n
         "완화종목수": int(affected),
         "VIX": round(float(current_vix), 2),
     }
+    if not persist:
+        return out.sort_values("AI수급점수", ascending=False), metric
     trend_path = "theme_quality_trend.csv"
     try:
         if os.path.exists(trend_path):
@@ -1365,7 +1419,8 @@ def apply_pullback_trade_rules(df_final, current_vix=20.0):
     return out.sort_values("AI수급점수", ascending=False)
 
 
-def apply_swing_strategy_overlay(df_final, current_vix=20.0, max_buy_candidates=2, as_of_date=None):
+def apply_swing_strategy_overlay(df_final, current_vix=20.0, max_buy_candidates=2, as_of_date=None,
+                                 history_file=REGULAR_HISTORY):
     """
     사용자의 1~2주 스윙 성향에 맞춰 연기금 중심 수급, 눌림목/돌파 진입유형,
     후보 수 제한, 보유 점검 신호를 한 번 더 입힙니다.
@@ -1417,9 +1472,9 @@ def apply_swing_strategy_overlay(df_final, current_vix=20.0, max_buy_candidates=
     out["수급흡수율"] = 0.0
     out["수급지속일수"] = 0
     try:
-        hist = _load_history_prices()
-        if not hist.empty and csv_exists("history.csv"):
-            raw_hist = read_table_prefer_db("history.csv")
+        hist = _load_history_prices(history_file)
+        if not hist.empty:
+            raw_hist = _load_analysis_history(history_file)
             if not raw_hist.empty and {"종목명", "일자", "연기금", "투신", "사모", "외인"}.issubset(raw_hist.columns):
                 raw_hist = raw_hist.copy()
                 raw_hist["일자_dt"] = pd.to_datetime(raw_hist["일자"].astype(str).str.replace("-", "", regex=False), format="%Y%m%d", errors="coerce")
@@ -1905,7 +1960,7 @@ def write_daily_swing_candidates(df_final, today_date):
         "날짜", "종목명", "종목코드", "테마", "매수후보", "진입유형", "스윙우선순위",
         "전략슬리브", "기관동행점수", "수급품질점수", "주도주점수", "수급흡수율", "종목체급", "20일평균거래대금(억)",
         "연기금5일강도(%)", "연기금10일강도(%)", "진입코멘트", "매도점검",
-        "현재가", "AI수급점수", "신호등급",
+        "현재가", "AI수급점수", "신호등급", "price_finality", "price_date",
     ]
     if df_final.empty:
         return
@@ -1999,7 +2054,7 @@ def _request_html(url, headers, timeout=4, retries=2):
                 print(f"⚠️ 요청 실패: {url} ({e})")
                 return None
 
-def load_score_trend_safe():
+def load_score_trend_safe(score_file="score_trend.csv"):
     """머지 충돌/깨진 score_trend.csv를 방어적으로 로드."""
     base_cols = ['종목명', '종목코드', 'AI수급점수', '순위', '날짜']
     optional_cols = [
@@ -2007,10 +2062,10 @@ def load_score_trend_safe():
         '수급지속일수', '종목체급', '전략슬리브', '거래대금활력', '20일평균거래대금(억)',
         '진입코멘트', '매도점검', '테마', '정배열', '추세품질점수', 'MA5', 'MA10', 'MA20', 'AI순위'
     ]
-    if not csv_exists("score_trend.csv"):
+    if not csv_exists(score_file):
         return pd.DataFrame(columns=base_cols)
     try:
-        df = read_table_prefer_db("score_trend.csv", dtype={"종목코드": str})
+        df = read_table_prefer_db(score_file, dtype={"종목코드": str})
     except Exception:
         raise RuntimeError("score_trend_existing_snapshot_unreadable") from None
     if df is None or df.empty:
@@ -2421,9 +2476,25 @@ def run_super_parse(months=SUPER_PARSE_DEFAULT_MONTHS, years=None, max_stocks=No
     months = max(SUPER_PARSE_DEFAULT_MONTHS, min(months, SUPER_PARSE_MAX_YEARS * 12))
     print(f"🧱 [super-parse] 최근 {months}개월 가격/수급 누적 수집을 시작합니다.")
 
+    KST = timezone(timedelta(hours=9))
+    now_kst = datetime.now(KST)
+    is_eod_updated = (now_kst.hour > 15) or (now_kst.hour == 15 and now_kst.minute >= 40)
+    ref_date = now_kst.date() if is_eod_updated else (now_kst - timedelta(days=1)).date()
+    while ref_date.weekday() >= 5:
+        ref_date = ref_date - timedelta(days=1)
+    input_date = ref_date.strftime("%Y%m%d")
+    try:
+        reference = load_scraper_reference(now_kst)
+    except (OSError, ValueError):
+        print("[price] provisional: reviewed KRX input was rejected")
+        return
+    if reference is None:
+        print("[price] provisional: reviewed KRX input is unavailable")
+        return
+    _, price_evidence, official_bars = reference
+
     migrate_csv_to_sqlite_once([
         ("data", "data.csv"),
-        ("history", "history.csv"),
         ("score_trend", "score_trend.csv"),
         ("replay_score_trend", "replay_score_trend.csv"),
         ("swing_trades", "swing_trades.csv"),
@@ -2444,13 +2515,6 @@ def run_super_parse(months=SUPER_PARSE_DEFAULT_MONTHS, years=None, max_stocks=No
         df_target = df_target.head(int(max_stocks))
         print(f"🧪 테스트 제한: 상위 {len(df_target)}개 종목만 수집합니다.")
 
-    KST = timezone(timedelta(hours=9))
-    now_kst = datetime.now(KST)
-    is_eod_updated = (now_kst.hour > 15) or (now_kst.hour == 15 and now_kst.minute >= 40)
-    ref_date = now_kst.date() if is_eod_updated else (now_kst - timedelta(days=1)).date()
-    while ref_date.weekday() >= 5:
-        ref_date = ref_date - timedelta(days=1)
-    input_date = ref_date.strftime("%Y%m%d")
     cutoff = (now_kst - timedelta(days=months * 31)).date()
     print(f"   - 기준일: {input_date} / 컷오프: {cutoff.strftime('%Y%m%d')}")
     max_pages = max(1, min(28, int((months * 22 + 29) // 30) + 2))
@@ -2473,7 +2537,8 @@ def run_super_parse(months=SUPER_PARSE_DEFAULT_MONTHS, years=None, max_stocks=No
         name = getattr(row, "종목명")
         try:
             rows, empty_pages, failed_pages, page_dates = _collect_kis_history_backfill(
-                name, code, url_kis, headers, input_date, cutoff, max_pages
+                name, code, url_kis, headers, input_date, cutoff, max_pages,
+                official_bars=official_bars, price_evidence=price_evidence,
             )
             history_rows.extend(rows)
             empty_response_count += empty_pages
@@ -2490,31 +2555,55 @@ def run_super_parse(months=SUPER_PARSE_DEFAULT_MONTHS, years=None, max_stocks=No
         print("❌ super-parse로 추가 수집된 데이터가 없습니다.")
         return
 
-    merged_history = merge_history_snapshot(pd.DataFrame(history_rows))
-    write_table_dual(merged_history, "history.csv", index=False, encoding="utf-8-sig")
-    replay = build_replay_score_trend()
+    merged_history = merge_history_snapshot(pd.DataFrame(history_rows), REGULAR_HISTORY)
+    write_table_dual(merged_history, REGULAR_HISTORY, index=False, encoding="utf-8-sig")
     trades, perf = build_swing_backtest_files()
     print(
         f"✅ super-parse 완료: history {len(merged_history):,}행, "
-        f"replay {len(replay):,}행, trades {len(trades):,}행, performance {len(perf):,}행"
+        f"trades {len(trades):,}행, performance {len(perf):,}행"
     )
 
-def run_scraper(manual_full_parse=False):
-    print("🚀 수집기 봇 가동 시작 (V40.4 기관 수급 눌림목 최적화 & 백테스트 방어)...")
-    migrate_csv_to_sqlite_once([
-        ("data", "data.csv"),
-        ("history", "history.csv"),
-        ("score_trend", "score_trend.csv"),
-        ("performance_trend", "performance_trend.csv"),
-        ("theme_suggestions", "theme_suggestions.csv"),
-        ("theme_quality_trend", "theme_quality_trend.csv"),
-        ("portfolio", "portfolio.csv"),
-        ("dart_map", "dart_map.csv"),
-        ("theme_map", "theme_map.csv"),
-    ])
-    KST = timezone(timedelta(hours=9))
-    now_kst = datetime.now(KST)
-    
+def run_scraper(manual_full_parse=False, *, confirmed=False):
+    now_kst = datetime.now(timezone(timedelta(hours=9)))
+    eod = (now_kst.hour, now_kst.minute) >= (15, 40)
+    ref_date = now_kst.date() if eod else (now_kst - timedelta(days=1)).date()
+    while ref_date.weekday() >= 5:
+        ref_date -= timedelta(days=1)
+    today_date = ref_date.isoformat()
+    evidence, official_bars, signal_dates = {}, {}, []
+    reference_sha = None
+    score_file = REGULAR_SCORES if confirmed else "score_trend.csv"
+    data_file = REGULAR_DATA if confirmed else "data.csv"
+    history_file = REGULAR_HISTORY if confirmed else PROVISIONAL_HISTORY
+    finality = CONFIRMED if confirmed else PROVISIONAL
+    bundle_path = Path("data/quant_confirmed.json")
+
+    if confirmed:
+        try:
+            reference = load_scraper_reference(now_kst)
+            if reference is None:
+                raise ValueError("regular_price_reference_required")
+            reference_sha, evidence, official_bars = reference
+            calendar = load_calendar(now_kst)
+            code_sha = os.environ.get("ALPHAPULSE_QUANT_CODE_SHA", "")
+            if not re.fullmatch("[0-9a-f]{40}", code_sha):
+                raise ValueError("regular_price_generator_revision_required")
+            official_dates = set(day for _, day in official_bars)
+            today_date = max((day for day in calendar["sessions"] if day in official_dates), default="")
+            signal_dates = signal_window(calendar, today_date)
+            if len(signal_dates) != MIN_SIGNAL_SESSIONS:
+                raise ValueError("regular_price_calendar_window_incomplete")
+            if bundle_path.exists():
+                prior_as_of = read_confirmed_as_of(bundle_path)
+                if prior_as_of >= today_date:
+                    print(f"[price] 기존 확정 순위 유지 · 기준일 {prior_as_of}")
+                    return
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            print(f"[price] 확정 순위 갱신 보류 · {error}")
+            return
+    target_kis_date = today_date.replace("-", "")
+    target_source_health = {}
+
     try:
         vix_hist = yf.Ticker("^VIX").history(period="1d")
         current_vix = float(vix_hist['Close'].iloc[-1])
@@ -2525,30 +2614,17 @@ def run_scraper(manual_full_parse=False):
     print(f"🌍 실시간 VIX 지수: {current_vix:.2f} ➔ [{regime}] 가동")
     macro_str_for_scoring, news_str_for_scoring, macro_recency_score, repeated_topics_text = get_live_macro_and_news()
 
-    is_eod_updated = (now_kst.hour > 15) or (now_kst.hour == 15 and now_kst.minute >= 40)
-    ref_date = now_kst.date() if is_eod_updated else (now_kst - timedelta(days=1)).date()
-    # 주말에는 직전 영업일(금요일) 기준으로 캐시/수집 일자를 맞춤
-    while ref_date.weekday() >= 5:
-        ref_date = ref_date - timedelta(days=1)
-    target_kis_date = ref_date.strftime("%Y%m%d")
-    # 성과/트렌드 기록일은 실제 거래 기준일(ref_date)로 고정해 주말 실행 시 날짜 왜곡을 방지
-    today_date = ref_date.strftime("%Y-%m-%d")
-    target_source_health = {}
-
-    already_fetched_kis = False
-    if csv_exists("history.csv"):
-        try:
-            df_hist_check = read_table_prefer_db("history.csv")
-            if not df_hist_check.empty and '일자' in df_hist_check.columns:
-                latest_kis_date = str(df_hist_check['일자'].max()).replace("-", "")
-                if latest_kis_date == target_kis_date:
-                    already_fetched_kis = True
-        except Exception as e:
-            print(f"[WARN] history.csv 점검 실패: {e}")
+    cached = read_table_prefer_db(data_file) if csv_exists(data_file) else pd.DataFrame()
+    already_fetched_kis = (not confirmed and not cached.empty
+                           and {"price_date", "price_finality", "rank_scope", "universe_count"} <= set(cached)
+                           and cached["price_date"].eq(today_date).all()
+                           and cached["price_finality"].eq(PROVISIONAL).all()
+                           and cached["rank_scope"].eq("complete").all()
+                           and cached["universe_count"].eq(len(cached)).all())
 
     force_full_parse = False
-    if csv_exists("data.csv"):
-        df_check = read_table_prefer_db("data.csv")
+    if csv_exists(data_file):
+        df_check = read_table_prefer_db(data_file)
         if '추세상승' not in df_check.columns:
             force_full_parse = True
             print("⚠️ 기존 데이터에 [추세상승] 정보가 없습니다. 새로운 로직 적용을 위해 1회 한투 API를 강제 호출합니다.")
@@ -2556,21 +2632,18 @@ def run_scraper(manual_full_parse=False):
         force_full_parse = True
         print("🛠️ 수동 강제 옵션(--full-parse)으로 풀 파싱 모드를 실행합니다.")
 
-    history_lookback_days = FULL_PARSE_LOOKBACK_DAYS if force_full_parse else NORMAL_LOOKBACK_DAYS
-
-    is_test_mode = False # 🔥 테스트 모드 여부를 감지하는 플래그 설정
+    history_lookback_days = FULL_PARSE_LOOKBACK_DAYS if force_full_parse and not confirmed else MIN_SIGNAL_SESSIONS
 
     # ==========================================
     # 1. 슈퍼 캐시 모드 (테스트 모드)
     # ==========================================
-    if already_fetched_kis and csv_exists("data.csv") and not force_full_parse:
-        is_test_mode = True # KIS API를 스킵하는 테스트 워크플로우임을 확정
+    if already_fetched_kis and not force_full_parse:
         print(f"⚡ [슈퍼 캐시 모드] 기준일({target_kis_date}) 수급 데이터 존재 확인. KIS API를 스킵합니다.")
         
         df_target = get_target_stock_list(checked_at=now_kst, trade_date=today_date)
         target_source_health = df_target.attrs.get("source_health", {})
-        df_final = read_table_prefer_db("data.csv")
-        
+        df_final = cached
+
         updated_rows = []
         for idx, row in df_final.iterrows():
             row_dict = row.to_dict()
@@ -2634,15 +2707,19 @@ def run_scraper(manual_full_parse=False):
 
         df_final = pd.DataFrame(updated_rows).sort_values('AI수급점수', ascending=False)
         
-        eval_msg = "⚡ (슈퍼 캐시 모드로 재산출된 랭킹입니다.)\n\n"
             
     # ==========================================
     # 2. 풀 파싱 모드 (정규 수집)
     # ==========================================
     else:
         print("📥 [풀 파싱 모드] 새로운 수급 데이터 및 추세 정보를 KIS API로부터 수집합니다.")
-        df_target = get_target_stock_list(checked_at=now_kst, trade_date=today_date)
+        df_target = get_target_stock_list() if confirmed else get_target_stock_list(
+            checked_at=now_kst, trade_date=today_date,
+        )
         target_source_health = df_target.attrs.get("source_health", {})
+        if confirmed and target_source_health.get("상태") != "ok":
+            print("[price] 확정 순위 갱신 보류 · 전체 종목군 미확인")
+            return
         token = get_kis_access_token()
         kis_app_key, kis_app_secret = resolve_kis_credentials()
         if not token or not kis_app_key or not kis_app_secret:
@@ -2666,7 +2743,7 @@ def run_scraper(manual_full_parse=False):
                 print(f"[WARN] 섹터 수집 실패({name}/{code}): {e}")
             theme_name = resolve_theme_label(code, name, sector_name)
 
-            params = {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": code, "FID_INPUT_DATE_1": target_kis_date, "FID_ORG_ADJ_PRC": "0", "FID_ETC_CLS_CODE": "0"}
+            params = {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": code, "FID_INPUT_DATE_1": target_kis_date, "FID_ORG_ADJ_PRC": "", "FID_ETC_CLS_CODE": ""}
             
             try:
                 res = requests.get(url_kis, headers=headers, params=params, timeout=5)
@@ -2674,49 +2751,53 @@ def run_scraper(manual_full_parse=False):
                 foreign_streak, pension_streak, f_buying, p_buying = 0, 0, True, True  
                 closes, volumes, trade_values, vol_tr_sum_5d = [], [], [], 0 
 
-                if res.status_code == 200 and res.json().get('rt_cd') == "0":
-                    daily_list = res.json().get('output2', [])
-                    if daily_list:
-                        for idx, daily in enumerate(daily_list[:history_lookback_days]): 
-                            close_prc = safe_api_float(daily.get('stck_clpr'))
-                            vol = safe_api_float(daily.get('acml_vol'))
-                            trade_value = vol * close_prc
-                            
-                            f_amt = safe_api_float(daily.get('frgn_ntby_qty')) * close_prc
-                            p_amt = safe_api_float(daily.get('fund_ntby_qty')) * close_prc
-                            t_amt = safe_api_float(daily.get('ivtr_ntby_qty')) * close_prc
-                            pef_amt = safe_api_float(daily.get('pe_fund_ntby_vol')) * close_prc
-                            
-                            if idx < 20:
-                                closes.append(close_prc)
-                                volumes.append(vol)
-                                trade_values.append(trade_value)
-                                f_amt_sum += f_amt; p_amt_sum += p_amt; t_amt_sum += t_amt; pef_amt_sum += pef_amt
-                                if idx < 5: vol_tr_sum_5d += trade_value
+                now_observed = datetime.now(now_kst.tzinfo).isoformat()
+                payload = res.json()
+                if res.status_code != 200 or payload.get('rt_cd') != "0":
+                    continue
+                daily_rows = payload.get('output2', [])
+                if confirmed:
+                    bound = bind_regular_days(code, daily_rows, official_bars, today_date, history_lookback_days)
+                    if [day for _, day, _ in bound] != signal_dates[::-1]:
+                        continue
+                else:
+                    bound = bind_provisional_days(daily_rows, today_date, history_lookback_days)
+                    if not bound:
+                        continue
+                price_day = bound[0][1]
+                daily_list = [daily for daily, _, _ in bound]
+                for idx, (daily, day, bar) in enumerate(bound):
+                    history_list.append(history_row_from_kis_daily(
+                        name, code, daily, day, bar, evidence, now_observed))
+                    if idx < 20:
+                        close_prc, vol = float(bar['close']), float(bar['volume'])
+                        trade_value = vol * close_prc
+                        closes.append(close_prc)
+                        volumes.append(vol)
+                        trade_values.append(trade_value)
+                        f_amt_sum += safe_api_float(daily.get('frgn_ntby_qty')) * close_prc
+                        p_amt_sum += safe_api_float(daily.get('fund_ntby_qty')) * close_prc
+                        t_amt_sum += safe_api_float(daily.get('ivtr_ntby_qty')) * close_prc
+                        pef_amt_sum += safe_api_float(daily.get('pe_fund_ntby_vol')) * close_prc
+                        if idx < 5:
+                            vol_tr_sum_5d += trade_value
 
-                            history_list.append({
-                                '종목명': name, '일자': daily.get('stck_bsop_date', ''),
-                                '종가': close_prc, '외인': f_amt / 1_000_000, '연기금': p_amt / 1_000_000,
-                                '투신': t_amt / 1_000_000, '사모': pef_amt / 1_000_000,
-                                '거래량': vol, '거래대금(억)': trade_value / 100_000_000
-                            })
+                if closes and closes[0] > 0:
+                    prpr = closes[0]
+                    if reference_price > 0 and marcap > 0:
+                        marcap = marcap * (prpr / reference_price)
+                if len(closes) >= 2 and closes[1] > 0:
+                    daily_return = ((closes[0] / closes[1]) - 1.0) * 100.0
 
-                        if closes and closes[0] > 0:
-                            prpr = closes[0]
-                            if reference_price > 0 and marcap > 0:
-                                marcap = marcap * (prpr / reference_price)
-                        if len(closes) >= 2 and closes[1] > 0:
-                            daily_return = ((closes[0] / closes[1]) - 1.0) * 100.0
-
-                        for daily in daily_list:
-                            f_qty, p_qty = safe_api_float(daily.get('frgn_ntby_qty')), safe_api_float(daily.get('fund_ntby_qty'))
-                            if f_buying:
-                                if f_qty > 0: foreign_streak += 1
-                                else: f_buying = False
-                            if p_buying:
-                                if p_qty > 0: pension_streak += 1
-                                else: p_buying = False
-                            if not f_buying and not p_buying: break
+                for daily in daily_list if confirmed else daily_rows:
+                    f_qty, p_qty = safe_api_float(daily.get('frgn_ntby_qty')), safe_api_float(daily.get('fund_ntby_qty'))
+                    if f_buying:
+                        if f_qty > 0: foreign_streak += 1
+                        else: f_buying = False
+                    if p_buying:
+                        if p_qty > 0: pension_streak += 1
+                        else: p_buying = False
+                    if not f_buying and not p_buying: break
 
                 ma20 = sum(closes) / len(closes) if closes else prpr
                 gap_20, marcap_won = (prpr / ma20) * 100 if ma20 else 100, marcap * 100_000_000 
@@ -2794,49 +2875,60 @@ def run_scraper(manual_full_parse=False):
                     '시가총액': marcap, 'PER': row.PER, 'ROE': row.ROE,
                     '뉴스테마가점': qual_details.get("theme_boost_applied", 0.0),
                     '뉴스톤계수': qual_details.get("theme_tone_mult", 0.0),
-                    '뉴스부정키워드수': qual_details.get("negative_hits", 0)
+                    '뉴스부정키워드수': qual_details.get("negative_hits", 0),
+                    'price_input_sha256': reference_sha,
+                    'price_observed_at': now_observed,
+                    **price_columns(price_day, evidence, bound[0][2]),
                 })
             except Exception as e:
                 print(f"[WARN] 종목 처리 실패({name}/{code}): {e}")
             time.sleep(0.2) 
 
-        if not data_list: return
+        if (not data_list or len(data_list) != len(df_target)
+                or len({row["price_date"] for row in data_list}) != 1):
+            print(f"[price] {finality} 순위 갱신 보류 · 확보 {len(data_list)}/{len(df_target)}종목")
+            if confirmed and bundle_path.exists():
+                print(f"[price] 마지막 확정 순위 · 기준일 {read_confirmed_as_of(bundle_path)}")
+            return
+        today_date = data_list[0]["price_date"]
 
         df_final = pd.DataFrame(data_list).sort_values('AI수급점수', ascending=False)
         
         df_history = pd.DataFrame(history_list)
         if not df_history.empty:
-            df_history_merged = merge_history_snapshot(df_history)
-            write_table_dual(df_history_merged, "history.csv", index=False, encoding='utf-8-sig')
-            print(f"📚 history.csv 누적 병합 완료: 신규 {len(df_history):,}행 → 누적 {len(df_history_merged):,}행")
-        else:
-            # 빈 수집 결과로 기존 history.csv를 덮어써서 파일이 깨지는 상황 방지
-            print("⚠️ history_list가 비어 있어 history.csv 갱신을 건너뜁니다. (기존 파일 유지)")
-
-        eval_msg = ""
-    
+            df_history_merged = merge_history_snapshot(df_history, history_file)
+            write_table_dual(df_history_merged, history_file, index=False, encoding='utf-8-sig')
+            print(f"📚 {finality} 일봉: 신규 입력 {len(df_history):,}행 → 누적 {len(df_history_merged):,}행")
     # 상위 후보군 정성 심화(공시/리포트) 재보정
     df_final = apply_enhanced_qual_for_top_candidates(df_final, current_vix=current_vix, top_n=40)
     # 상위권 특정 테마 쏠림 완화
     df_final = apply_theme_crowding_penalty(df_final, top_n=40, crowd_ratio=0.3)
     # 테마 가점 품질 모니터링 + 과열 자동 완화
     df_final, theme_quality_metric = apply_theme_contribution_guard(
-        df_final, today_date=today_date, current_vix=current_vix, top_n=40
+        df_final, today_date=today_date, current_vix=current_vix, top_n=40, persist=not confirmed
     )
     # 캐시 모드에서도 최근 종가 기준 정배열/추세품질을 다시 입혀 하락 추세 종목을 눌러줍니다.
-    df_final = enrich_trend_quality_from_history(df_final)
+    df_final = enrich_trend_quality_from_history(df_final, history_file, as_of_date=today_date)
     # 눌림목 전용 미세 룰(과열 추격 억제 + 정상 눌림 우대)
     df_final = apply_pullback_trade_rules(df_final, current_vix=current_vix)
     # 일별 점수 변동성 완화(스윙 관점 안정화)
-    df_final = apply_score_stability(df_final, today_date=today_date, max_daily_delta=8.0, smooth_alpha=0.7)
+    df_final = apply_score_stability(
+        df_final, today_date=today_date, max_daily_delta=8.0, smooth_alpha=0.7,
+        score_file=score_file, finality=finality,
+    )
     # 신호 신뢰도 계층화(VIX 레짐별 임계치)
     df_final = add_signal_confidence(df_final, current_vix=current_vix)
     max_buy_candidates = resolve_max_buy_candidates(current_vix)
     # 사용자 스윙 전략 오버레이: 연기금 중심 수급, 진입유형, 후보 수 제한, 매도 점검
-    df_final = apply_swing_strategy_overlay(df_final, current_vix=current_vix, max_buy_candidates=max_buy_candidates)
-    generate_theme_suggestions(df_final, today_date=today_date, top_n=40)
-    write_daily_swing_candidates(df_final, today_date)
-    write_table_dual(df_final, "data.csv", index=False, encoding='utf-8-sig')
+    df_final = apply_swing_strategy_overlay(
+        df_final, current_vix=current_vix, max_buy_candidates=max_buy_candidates,
+        as_of_date=today_date, history_file=history_file,
+    )
+    df_final = df_final.assign(rank_scope="complete", universe_count=len(df_final))
+    if not confirmed:
+        generate_theme_suggestions(df_final, today_date=today_date, top_n=40)
+        write_daily_swing_candidates(df_final, today_date)
+    write_table_dual(df_final, data_file, index=False, encoding='utf-8-sig')
 
     trend_cols = [
         '종목명', '종목코드', 'AI수급점수', '매수후보', '진입유형', '스윙우선순위',
@@ -2850,6 +2942,8 @@ def run_scraper(manual_full_parse=False):
         '거래대금활력', '20일평균거래대금(억)', '진입코멘트', '매도점검', '테마', '정배열', '추세품질점수',
         'MA5', 'MA10', 'MA20'
     ]
+    trend_cols.extend(col for col in df_final.columns if col.startswith("price_"))
+    trend_cols.extend(["rank_scope", "universe_count"])
     for c in trend_cols:
         if c not in df_final.columns:
             df_final[c] = None
@@ -2859,25 +2953,30 @@ def run_scraper(manual_full_parse=False):
     df_trend_new['순위'] = range(1, len(df_trend_new) + 1)
     df_trend_new['날짜'] = today_date
 
-    trend_file = "score_trend.csv"
+    trend_file = score_file
     if csv_exists(trend_file):
-        df_trend_old = load_score_trend_safe()
+        df_trend_old = load_score_trend_safe(trend_file)
         df_trend_old = df_trend_old[df_trend_old['날짜'] != today_date]
         trend_concat = pd.concat([df_trend_old, df_trend_new], ignore_index=True)
         write_table_dual(trend_concat, trend_file, index=False, encoding='utf-8-sig')
     else:
         write_table_dual(df_trend_new, trend_file, index=False, encoding='utf-8-sig')
 
-    try:
-        build_swing_backtest_files(top_n=3, horizons=SWING_HORIZONS, primary_horizon=PRIMARY_SWING_HORIZON)
-    except Exception as e:
-        print(f"[WARN] 스윙 백테스트 파일 생성 실패: {e}")
+    if confirmed:
+        # Use the exact complete window that generated this ranking.
+        write_confirmed_bundle(
+            bundle_path, code_sha=code_sha,
+            scoring_sha256=sha256(Path(calculate_rsi.__code__.co_filename).read_bytes()).hexdigest(),
+            calendar=calendar, generated_at=datetime.now(now_kst.tzinfo), as_of=today_date,
+            universe=df_target["종목코드"].tolist(), scores=df_trend_new.to_csv(index=False),
+            history=pd.DataFrame(history_list).to_csv(index=False),
+        )
+        try:
+            build_swing_backtest_files(top_n=3, horizons=SWING_HORIZONS, primary_horizon=PRIMARY_SWING_HORIZON)
+        except Exception as error:
+            print(f"[WARN] 스윙 백테스트 파일 생성 실패: {error}")
+        return
 
-    # ==========================================
-    # 레거시 Top3 정산 로직
-    # ==========================================
-    portfolio_file = resolve_csv_path("portfolio.csv")
-    perf_file = "legacy_performance_trend.csv"
     top3_names = df_final.head(3)['종목명'].tolist() 
     tq = theme_quality_metric if isinstance(theme_quality_metric, dict) else {}
     theme_quality_text = (
@@ -2886,74 +2985,6 @@ def run_scraper(manual_full_parse=False):
         f"- 지배테마/비중: {tq.get('지배테마', '-')} / {float(tq.get('지배테마비중', 0.0))*100:.1f}%\n"
         f"- 완화강도/완화종목수: {float(tq.get('완화강도', 0.0)):.2f} / {int(tq.get('완화종목수', 0))}"
     )
-
-    if os.path.exists(portfolio_file):
-        try:
-            df_port = safe_read_csv_with_conflict_guard(portfolio_file)
-            if df_port.empty or not {"종목명", "매수가"}.issubset(df_port.columns):
-                raise ValueError("portfolio.csv 형식 오류 또는 비어 있음")
-            
-            returns, eval_details = [], []
-            for _, row in df_port.iterrows():
-                p_stock = row['종목명']
-                p_buy = row['매수가']
-                today_row = df_final[df_final['종목명'] == p_stock]
-                p_sell = today_row.iloc[0]['현재가'] if not today_row.empty else p_buy
-                ret = ((p_sell - p_buy) / p_buy) * 100
-                returns.append(ret)
-                mark = "🔴" if ret > 0 else "🔵" if ret < 0 else "⚫"
-                eval_details.append(f"- {p_stock}: {ret:+.2f}% {mark}")
-            
-            daily_ret = sum(returns) / len(returns) if returns else 0
-            
-            # 🔥 [방어 로직] KIS API를 스킵하는 테스트 모드일 때는 포트폴리오 수익률을 절대 갱신하지 않음
-            if not is_test_mode:
-                cum_ret = daily_ret
-                if csv_exists(perf_file):
-                    df_perf = read_table_prefer_db(perf_file)
-                    if not df_perf.empty:
-                        df_perf = df_perf[df_perf['날짜'] != today_date] 
-                        cum_ret = df_perf['누적수익률'].iloc[-1] + daily_ret if len(df_perf) > 0 else daily_ret
-                    else: df_perf = pd.DataFrame(columns=['날짜', '일간수익률', '누적수익률'])
-                else: df_perf = pd.DataFrame(columns=['날짜', '일간수익률', '누적수익률'])
-
-                perf_concat = pd.concat(
-                    [df_perf, pd.DataFrame([{'날짜': today_date, '일간수익률': daily_ret, '누적수익률': cum_ret}])],
-                    ignore_index=True
-                )
-                # 누적수익률은 기존 값 신뢰 대신 일간수익률로 항상 재계산해
-                # 중간 데이터 꼬임(누적 리셋) 시에도 자동 복구되도록 한다.
-                perf_concat['일간수익률'] = pd.to_numeric(perf_concat['일간수익률'], errors='coerce').fillna(0.0)
-                perf_concat['날짜_dt'] = pd.to_datetime(perf_concat['날짜'], errors='coerce')
-                perf_concat = perf_concat.dropna(subset=['날짜_dt']).sort_values('날짜_dt')
-                perf_concat = perf_concat.drop_duplicates(subset=['날짜'], keep='last')
-                perf_concat['누적수익률'] = perf_concat['일간수익률'].cumsum().round(6)
-                perf_concat = perf_concat.drop(columns=['날짜_dt'], errors='ignore')
-                equity = 1.0 + (perf_concat['누적수익률'] / 100.0)
-                rolling_peak = equity.cummax().replace(0, 1e-9)
-                drawdown = ((equity / rolling_peak) - 1.0) * 100.0
-                perf_concat['최대낙폭(%)'] = drawdown.round(2)
-                perf_concat['리스크상태'] = perf_concat['최대낙폭(%)'].apply(
-                    lambda x: "High" if x <= -8 else ("Medium" if x <= -4 else "Low")
-                )
-                write_table_dual(perf_concat, perf_file, index=False, encoding='utf-8-sig')
-
-            if is_eod_updated:
-                eval_msg += "📝 *[전일 추천 Top 3 최종 성적표]*\n" + "\n".join(eval_details) + f"\n➡️ *오늘 포트폴리오 최종 수익률: {daily_ret:+.2f}%*\n\n"
-                
-                if not is_test_mode:
-                    top3_df = df_final.head(3)[['종목명', '현재가']].rename(columns={'현재가': '매수가'})
-                    top3_df['날짜'] = today_date
-                    write_table_dual(top3_df, "portfolio.csv", index=False, encoding='utf-8-sig')
-            else:
-                eval_msg += "📝 *[현재 포트폴리오 장중 수익률]*\n" + "\n".join(eval_details) + f"\n➡️ *실시간 수익률: {daily_ret:+.2f}%*\n\n"
-        except Exception as e:
-            print(f"[WARN] 백테스트 정산 실패: {e}")
-    else:
-        if is_eod_updated and not is_test_mode:
-            top3_df = df_final.head(3)[['종목명', '현재가']].rename(columns={'현재가': '매수가'})
-            top3_df['날짜'] = today_date
-            write_table_dual(top3_df, "portfolio.csv", index=False, encoding='utf-8-sig')
 
     # ==========================================
     # 텔레그램 발송 및 AI 리포트
@@ -2965,9 +2996,9 @@ def run_scraper(manual_full_parse=False):
             top3_str = ", ".join(top3_names)
             MY_STREAMLIT_URL = "https://ge82mjcdoxngn3p6udv5sy.streamlit.app"
             top_N_names = df_final.head(20)['종목명'].tolist()
-            if csv_exists("history.csv"):
+            if csv_exists(history_file):
                 try:
-                    df_history = read_table_prefer_db("history.csv")
+                    df_history = _load_analysis_history(history_file)
                     required_cols = {"일자", "종목명", "외인", "연기금"}
                     if not df_history.empty and required_cols.issubset(df_history.columns):
                         latest_date = df_history['일자'].max()
@@ -2984,7 +3015,7 @@ def run_scraper(manual_full_parse=False):
             macro_str, news_str = macro_str_for_scoring, news_str_for_scoring
             top3_event_context = build_top3_event_context(df_final)
             print("📌 Top3 공시/리포트 컨텍스트 수집 완료")
-            session_label = "장 마감" if is_eod_updated else "장중"
+            session_label = f"잠정 관측 (기준일 {today_date})"
             
             prompt = f"""
             너는 AlphaPulse 수석 퀀트 애널리스트야. 오늘은 {now_kst.strftime("%Y년 %m월 %d일")}이야.
@@ -3023,15 +3054,15 @@ def run_scraper(manual_full_parse=False):
             )
             
             with open("report.md", "w", encoding="utf-8") as f:
-                f.write(f"## 🌐 AlphaPulse 데일리 퀀트 리포트 ({now_kst.strftime('%Y-%m-%d %H:%M')})\n\n{response.text}")
+                f.write(f"## 🌐 AlphaPulse 잠정 퀀트 리포트 · 기준일 {today_date} ({now_kst.strftime('%Y-%m-%d %H:%M')})\n\n{response.text}")
 
             send_telegram_message(build_telegram_action_message(
-                df_final, now_kst, current_vix, regime, is_eod_updated,
-                source_health=target_source_health,
+                df_final, now_kst, current_vix, regime, eod,
+                source_health=target_source_health, provisional_day=today_date,
             ))
         except Exception as e:
             print(f"⚠️ AI 리포트 생성 실패: {e}")
-            fallback_report = f"""## 🌐 AlphaPulse 데일리 퀀트 리포트 ({now_kst.strftime('%Y-%m-%d %H:%M')})
+            fallback_report = f"""## 🌐 AlphaPulse 잠정 퀀트 리포트 · 기준일 {today_date} ({now_kst.strftime('%Y-%m-%d %H:%M')})
 
 AI 리포트 생성에 실패하여 자동 요약본으로 대체합니다.
 
@@ -3059,12 +3090,12 @@ AI 리포트 생성에 실패하여 자동 요약본으로 대체합니다.
             with open("report.md", "w", encoding="utf-8") as f:
                 f.write(fallback_report)
             send_telegram_message(build_telegram_action_message(
-                df_final, now_kst, current_vix, regime, is_eod_updated,
-                source_health=target_source_health,
+                df_final, now_kst, current_vix, regime, eod,
+                source_health=target_source_health, provisional_day=today_date,
             ))
     else:
         # API 키가 없더라도 report.md는 매 실행 최신화
-        fallback_report = f"""## 🌐 AlphaPulse 데일리 퀀트 리포트 ({now_kst.strftime('%Y-%m-%d %H:%M')})
+        fallback_report = f"""## 🌐 AlphaPulse 잠정 퀀트 리포트 · 기준일 {today_date} ({now_kst.strftime('%Y-%m-%d %H:%M')})
 
 Gemini API 키가 없어 자동 요약본으로 생성했습니다.
 
@@ -3092,8 +3123,8 @@ Gemini API 키가 없어 자동 요약본으로 생성했습니다.
         with open("report.md", "w", encoding="utf-8") as f:
             f.write(fallback_report)
         send_telegram_message(build_telegram_action_message(
-            df_final, now_kst, current_vix, regime, is_eod_updated,
-            source_health=target_source_health,
+            df_final, now_kst, current_vix, regime, eod,
+            source_health=target_source_health, provisional_day=today_date,
         ))
 
     # 주간 1회 용량 리포트 누적 + 매 실행 콘솔 요약
@@ -3101,6 +3132,7 @@ Gemini API 키가 없어 자동 요약본으로 생성했습니다.
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="AlphaPulse scraper runner")
+    parser.add_argument("--confirmed", action="store_true", help="비공개 검토 가격 및 공식 달력으로 확정 분석 실행")
     parser.add_argument("--full-parse", action="store_true", help="슈퍼 캐시를 무시하고 KIS 풀 파싱을 강제 실행")
     parser.add_argument("--super-parse", action="store_true", help="과거 가격/수급 데이터를 누적 수집하고 replay 백테스트를 재생성")
     parser.add_argument("--months", type=int, default=SUPER_PARSE_DEFAULT_MONTHS, help="super-parse 수집 기간(개월), 기본 6개월")
@@ -3110,4 +3142,4 @@ if __name__ == "__main__":
     if args.super_parse:
         run_super_parse(months=args.months, years=args.years, max_stocks=args.max_stocks)
     else:
-        run_scraper(manual_full_parse=args.full_parse)
+        run_scraper(manual_full_parse=args.full_parse, confirmed=args.confirmed)
