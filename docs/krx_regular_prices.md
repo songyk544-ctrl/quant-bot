@@ -8,7 +8,9 @@
 
 `data_krx_regular.csv`, `score_trend_krx_regular.csv`, `history_krx_regular.csv`와 비공개 전달용 `data/quant_confirmed.json`은 확정 분석에만 사용한다. 이전 완전본은 검증 실패 후에도 읽을 수 있고, 같은 날짜의 확정본 변경은 별도 정정 검토 대상이다. 공개 GitHub Actions에는 확정 파일을 연결하지 않는다. s8-agent는 승인된 비공개 전달 경로가 생기면 확정 파일을 별도 캐시에 보존하고 잠정 결과와 기준일을 나누어 표시한다.
 
-KRX Open API가 우선 공급 후보다. 계정 소유자가 [이용 방법][7]에 따라 로그인과 본인인증을 마친 뒤 인증키와 **유가증권 일별매매정보**, **코스닥 일별매매정보**의 활용을 각각 신청한다. 승인 전에 정규장 OHLC 원주가 보장, 06:00 KST 이전 게시·사후 정정 시각, 비공개 보관·파생 분석·표시 범위, 비용을 확인한다. 공개 약관에는 키당 하루 10,000회 한도, 비상업 목적, 화면 출처 표기, 제3자 제공 제한이 있다. 현재 검토 파일은 KRX 과거일 원본에 대한 계약을 유지한다. Open API 공급 연결은 별도 승인 대상이다. [서비스 목록][8] · [KRX API 이용약관][4]
+KRX Open API가 우선 공급 후보다. 2026-12-02 사용자가 **유가증권·코스닥 일별매매정보**와 **KOSPI·KOSDAQ 시리즈 일별시세정보**의 키와 서비스 승인을 확인했다. 정규장 원주가와 시점별 가용성, 시가총액·거래량·거래대금 기준, 정정·보관·파생 분석 이용 범위는 제한 검증 후 확정한다. 키는 기존 비공개 환경 또는 보안 저장소의 `ALPHAPULSE_KRX_API_KEY`로 관리한다. 공개 Quant-bot에는 키나 조회기를 연결하지 않는다. [서비스 목록][8] · [KRX API 이용약관][4]
+
+s8-agent #101에서 7거래일, 최신 거래일 세 시점, 250번째 거래일 표본을 합한 최대 30회 KRX 조회안을 검토한다. 이후 기존 비공개 수집 경로에서 검토 완료된 확정 가격을 한 번 고정하고 두 저장소가 같은 원본 SHA-256과 리비전을 읽는 구조를 검토한다. KIS는 현재가·장중 및 장후 관측·공식 투자자 수급을 공급한다. 기존 점수식과 가중치는 유지한다. [비공개 검증 Draft][12]
 
 ## 현재가 진입 판단과 종가 확인
 
@@ -29,3 +31,4 @@ KIS **주식현재가 시세2**(`FHPST01010000`, `inquire-price-2`)에는 전일
 [9]: https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_price_2/inquire_price_2.py
 [10]: https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_price_2/chk_inquire_price_2.py
 [11]: https://securities.koreainvestment.com/main/customer/tradetransfer/_static/TF04da010000.jsp
+[12]: https://github.com/songyk544-ctrl/s8-agent/pull/101
